@@ -1,0 +1,16 @@
+# Build output
+/build/
+/out/
+/cmake-build-*/
+
+# IDE / tooling
+/.vs/
+/.vscode/
+/.idea/
+*.user
+CMakeUserPresets.json
+compile_commands.json
+
+# OS
+.DS_Store
+Thumbs.db
