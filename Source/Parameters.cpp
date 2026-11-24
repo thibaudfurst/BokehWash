@@ -85,6 +85,10 @@ juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout()
     layout.add(makeChoice(order, "Block Order", { "MOD > REV", "REV > MOD" }, d::orderIndex));
     layout.add(makeFloat(output, "Output", { -24.0f, 6.0f, 0.1f }, d::outputDb, "dB"));
 
+    // POWER (the host's bypass) and the panel's BYPASS compare, added last so older states keep their order.
+    layout.add(makeBool(hostBypass, "Host Bypass", d::hostBypass));
+    layout.add(makeBool(panelBypass, "Panel Bypass", d::panelBypass));
+
     return layout;
 }
 

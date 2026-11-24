@@ -164,6 +164,46 @@ TEST_CASE("Input level drives the compressor", "[chain][input]")
     CHECK(ratio < static_cast<double>(dbToGain(9.0f)));
 }
 
+TEST_CASE("Gain reduction reports the block's peak, not its last sample", "[chain][comp]")
+{
+    constexpr double sampleRate = 48000.0;
+    auto settings = makeDefaultSettings();
+    settings.eqOn = false;
+    settings.symOn = false;
+    settings.revOn = false;
+    settings.compOn = true;
+    settings.compThresholdDb = -40.0f;
+    settings.compRatio = CompressorRatio::Infinite;
+    settings.compAttackMs = 1.0f;
+
+    BokehWashChain chain;
+    chain.prepare(sampleRate);
+
+    // A 5 ms burst at the start of a long block, then silence: the compressor has mostly released by the end.
+    StereoBuffer buffer{ 8192 };
+    for (std::size_t i = 0; i < 240; ++i)
+    {
+        buffer.left[i] = 0.9f;
+        buffer.right[i] = 0.9f;
+    }
+    chain.process(buffer.left.data(), buffer.right.data(), 8192, settings);
+    const auto peak = chain.getGainReductionDb();
+
+    // A silent block afterwards only sees the release tail, which is already lower.
+    StereoBuffer silence{ 32 };
+    chain.process(silence.left.data(), silence.right.data(), 32, settings);
+    const auto tail = chain.getGainReductionDb();
+
+    INFO("peak " << peak << " dB, tail " << tail << " dB");
+    CHECK(peak > 20.0f);
+    CHECK(tail < peak * 0.5f);
+
+    settings.compOn = false;
+    for (auto block = 0; block < 100; ++block)
+        chain.process(silence.left.data(), silence.right.data(), 32, settings);
+    CHECK(chain.getGainReductionDb() == 0.0f);
+}
+
 TEST_CASE("Output does not depend on the host block size", "[chain]")
 {
     constexpr double sampleRate = 48000.0;
@@ -283,6 +323,8 @@ TEST_CASE("Output does not depend on the host block size under automation", "[ch
         settings.reverbMixPercent = uniform(0.0f, 100.0f);
         settings.order = coin(rng) ? BlockOrder::ModThenRev : BlockOrder::RevThenMod;
         settings.outputDb = uniform(-12.0f, 6.0f);
+        settings.bypass = s % 7 == 5;
+        settings.powered = s % 9 != 6;
         timeline.push_back(settings);
     }
 
@@ -446,4 +488,172 @@ TEST_CASE("Default chain is about 60 dB down once the reported tail has passed",
     CHECK(after < overall * 1.0e-3f);
     // ...but not wildly overestimated: halfway through, the tail is still clearly audible.
     CHECK(std::max(peak(buffer.left, tailStart / 2), peak(buffer.right, tailStart / 2)) > overall * 1.0e-3f);
+}
+
+TEST_CASE("BYPASS passes the dry input untouched", "[chain][bypass]")
+{
+    auto settings = makeDefaultSettings();
+    settings.bypass = true;
+
+    BokehWashChain chain;
+    chain.prepare(48000.0);
+
+    std::mt19937 rng{ 5u };
+    StereoBuffer buffer{ 8192 };
+    fillNoise(buffer, rng);
+    const auto reference = buffer;
+
+    processInBlocks(chain, buffer, 480, settings);
+
+    CHECK(buffer.left == reference.left);
+    CHECK(buffer.right == reference.right);
+}
+
+TEST_CASE("BYPASS keeps the chain running, so its tails come back", "[chain][bypass]")
+{
+    constexpr double sampleRate = 48000.0;
+    auto settings = makeDefaultSettings();
+
+    BokehWashChain chain;
+    chain.prepare(sampleRate);
+
+    std::mt19937 rng{ 6u };
+    StereoBuffer noise{ 24000 };
+    fillNoise(noise, rng);
+    processInBlocks(chain, noise, 512, settings);
+
+    // Bypassed: silence in, silence out once the 20 ms fade has passed.
+    settings.bypass = true;
+    StereoBuffer bypassed{ 4800 };
+    processInBlocks(chain, bypassed, 512, settings);
+    CHECK(peak(bypassed.left, 1200) == 0.0f);
+    CHECK(peak(bypassed.right, 1200) == 0.0f);
+
+    // Back in: the reverb and delay tails are still there.
+    settings.bypass = false;
+    StereoBuffer back{ 4800 };
+    processInBlocks(chain, back, 512, settings);
+    CHECK(peak(back.left, 1200) > 1.0e-3f);
+}
+
+TEST_CASE("BYPASS cross-fades without a jump", "[chain][bypass]")
+{
+    auto settings = makeDefaultSettings();
+    settings.compOn = false;
+    settings.eqOn = false;
+    settings.symOn = false;
+    settings.revOn = false;
+    settings.outputDb = -12.0f; // the wet path is the input at a quarter of its level
+
+    BokehWashChain chain;
+    chain.prepare(48000.0);
+
+    StereoBuffer buffer{ 4800 };
+    std::fill(buffer.left.begin(), buffer.left.end(), 1.0f);
+    std::fill(buffer.right.begin(), buffer.right.end(), 1.0f);
+    processInBlocks(chain, buffer, 2400, settings);
+    REQUIRE(buffer.left.back() < 0.26f);
+
+    settings.bypass = true;
+    StereoBuffer fade{ 4800 };
+    std::fill(fade.left.begin(), fade.left.end(), 1.0f);
+    std::fill(fade.right.begin(), fade.right.end(), 1.0f);
+    processInBlocks(chain, fade, 64, settings);
+
+    // A 20 ms ramp from about 0.25 to 1: no step larger than a ramp's.
+    auto largestStep = 0.0f;
+    for (std::size_t i = 1; i < fade.left.size(); ++i)
+        largestStep = std::max(largestStep, std::abs(fade.left[i] - fade.left[i - 1]));
+    CHECK(largestStep < 0.01f);
+    CHECK(fade.left.back() == 1.0f);
+}
+
+TEST_CASE("POWER off passes the input, then restarts the chain from silence", "[chain][power]")
+{
+    constexpr double sampleRate = 48000.0;
+    auto settings = makeDefaultSettings();
+
+    BokehWashChain chain;
+    chain.prepare(sampleRate);
+
+    std::mt19937 rng{ 8u };
+    StereoBuffer noise{ 24000 };
+    fillNoise(noise, rng);
+    processInBlocks(chain, noise, 512, settings);
+
+    settings.powered = false;
+    StereoBuffer off{ 4800 };
+    fillNoise(off, rng);
+    const auto offInput = off;
+    processInBlocks(chain, off, 512, settings);
+    // After the fade, the input itself.
+    CHECK(std::equal(off.left.begin() + 1200, off.left.end(), offInput.left.begin() + 1200));
+    CHECK(std::equal(off.right.begin() + 1200, off.right.end(), offInput.right.begin() + 1200));
+
+    // Powered again with silence in: no stale tail from before.
+    settings.powered = true;
+    StereoBuffer on{ 4800 };
+    processInBlocks(chain, on, 512, settings);
+    CHECK(peak(on.left) < 1.0e-6f);
+    CHECK(peak(on.right) < 1.0e-6f);
+}
+
+TEST_CASE("POWER on cross-fades even when the chain started off", "[chain][power]")
+{
+    auto settings = makeDefaultSettings();
+    settings.compOn = false;
+    settings.eqOn = false;
+    settings.symOn = false;
+    settings.revOn = false;
+    settings.outputDb = -12.0f; // the wet path is the input at a quarter of its level
+    settings.powered = false;
+
+    // Prepared while off (a session saved with the host's bypass on): it rests from its first block.
+    BokehWashChain chain;
+    chain.prepare(48000.0);
+
+    StereoBuffer off{ 4800 };
+    std::fill(off.left.begin(), off.left.end(), 1.0f);
+    std::fill(off.right.begin(), off.right.end(), 1.0f);
+    processInBlocks(chain, off, 512, settings);
+    REQUIRE(off.left.back() == 1.0f);
+
+    settings.powered = true;
+    StereoBuffer on{ 4800 };
+    std::fill(on.left.begin(), on.left.end(), 1.0f);
+    std::fill(on.right.begin(), on.right.end(), 1.0f);
+    processInBlocks(chain, on, 64, settings);
+
+    // A 20 ms ramp from 1 down to about 0.25, starting from the dry input: no step larger than a ramp's.
+    auto largestStep = std::abs(on.left.front() - 1.0f);
+    for (std::size_t i = 1; i < on.left.size(); ++i)
+        largestStep = std::max(largestStep, std::abs(on.left[i] - on.left[i - 1]));
+    CHECK(largestStep < 0.01f);
+    CHECK(on.left.back() < 0.26f);
+}
+
+TEST_CASE("Gain reduction reads zero while bypassed or off", "[chain][comp][bypass]")
+{
+    auto settings = makeDefaultSettings();
+    settings.compOn = true;
+    settings.compThresholdDb = -40.0f;
+
+    const auto bypass = GENERATE(true, false);
+    BokehWashChain chain;
+    chain.prepare(48000.0);
+
+    StereoBuffer loud{ 512 };
+    std::fill(loud.left.begin(), loud.left.end(), 0.9f);
+    std::fill(loud.right.begin(), loud.right.end(), 0.9f);
+    chain.process(loud.left.data(), loud.right.data(), 512, settings);
+    REQUIRE(chain.getGainReductionDb() > 10.0f);
+
+    (bypass ? settings.bypass : settings.powered) = bypass;
+    for (auto block = 0; block < 10; ++block)
+    {
+        std::fill(loud.left.begin(), loud.left.end(), 0.9f);
+        std::fill(loud.right.begin(), loud.right.end(), 0.9f);
+        chain.process(loud.left.data(), loud.right.data(), 512, settings);
+    }
+    CHECK(chain.getGainReductionDb() == 0.0f);
 }

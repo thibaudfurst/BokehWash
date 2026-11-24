@@ -48,8 +48,8 @@ private:
 class ThreeBandEq
 {
 public:
-    static constexpr float lowShelfHz = 120.0f;
-    static constexpr float highShelfHz = 4000.0f;
+    static constexpr float lowShelfHz = 280.0f;
+    static constexpr float highShelfHz = 6300.0f;
     static constexpr float shelfQ = 0.707f;
     static constexpr float midQ = 0.9f;
 

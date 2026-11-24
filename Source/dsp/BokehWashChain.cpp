@@ -60,7 +60,9 @@ void BokehWashChain::prepare(double sampleRate)
 
     inputGain.reset(sampleRate, 0.05);
     outputGain.reset(sampleRate, 0.05);
+    dryMix.reset(sampleRate, bypassFadeSeconds);
     firstBlock = true;
+    resting = false;
 }
 
 void BokehWashChain::reset() noexcept
@@ -161,7 +163,14 @@ void BokehWashChain::processSubBlock(float* left, float* right, int n, BlockOrde
     }
 
     runWithBypass(
-        compState, left, right, n, [this](float* l, float* r, int m) { compressor.process(l, r, m); },
+        compState, left, right, n,
+        [this](float* l, float* r, int m)
+        {
+            compressor.process(l, r, m);
+            peakGainReductionDb = std::max(peakGainReductionDb,
+                                           compressor.takePeakGainReductionDb() * compState.enable.getCurrent()
+                                               * wetAmount);
+        },
         [this] { compressor.reset(); });
 
     runWithBypass(
@@ -232,6 +241,8 @@ bool allFinite(const float* samples, int numSamples) noexcept
 
 void BokehWashChain::process(float* left, float* right, int numSamples, const ChainSettings& settings) noexcept
 {
+    peakGainReductionDb = 0.0f;
+
     int offset = 0;
     while (offset < numSamples)
     {
@@ -243,6 +254,40 @@ void BokehWashChain::process(float* left, float* right, int numSamples, const Ch
         zeroNonFinite(l, n);
         zeroNonFinite(r, n);
 
+        // POWER back on: start from silence, every block and gain snapped to the current settings, while the
+        // dry input fades out.
+        const auto waking = resting && settings.powered;
+        if (waking)
+        {
+            reset();
+            resting = false;
+        }
+
+        const auto dryTarget = settings.bypass || !settings.powered ? 1.0f : 0.0f;
+        // A chain that rested from its very first block still has firstBlock set: waking, it fades, not snaps.
+        if (firstBlock && !waking)
+            dryMix.setCurrentAndTarget(dryTarget);
+        else
+            dryMix.setTarget(dryTarget);
+        if (waking)
+            firstBlock = true;
+
+        const auto fullyDry = !dryMix.isSmoothing() && dryMix.getTarget() == 1.0f;
+        if (fullyDry && !settings.powered)
+        {
+            resting = true; // the input passes through untouched; nothing runs
+            offset += n;
+            continue;
+        }
+
+        const auto mixing = fullyDry || dryMix.isSmoothing();
+        if (mixing)
+        {
+            std::copy_n(l, n, inputL.begin());
+            std::copy_n(r, n, inputR.begin());
+        }
+        wetAmount = 1.0f - dryMix.getCurrent();
+
         applySettings(settings);
         processSubBlock(l, r, n, settings.order);
 
@@ -252,6 +297,23 @@ void BokehWashChain::process(float* left, float* right, int numSamples, const Ch
             reset();
             std::fill_n(l, n, 0.0f);
             std::fill_n(r, n, 0.0f);
+        }
+
+        if (fullyDry)
+        {
+            // BYPASS: the chain keeps running for its tails, but the input is what comes out.
+            std::copy_n(inputL.begin(), n, l);
+            std::copy_n(inputR.begin(), n, r);
+        }
+        else if (mixing)
+        {
+            for (int i = 0; i < n; ++i)
+            {
+                const auto d = dryMix.next();
+                const auto idx = static_cast<std::size_t>(i);
+                l[i] += d * (inputL[idx] - l[i]);
+                r[i] += d * (inputR[idx] - r[i]);
+            }
         }
 
         offset += n;

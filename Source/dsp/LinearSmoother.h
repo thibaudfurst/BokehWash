@@ -50,6 +50,7 @@ public:
     void snapToTarget() noexcept { setCurrentAndTarget(target); }
 
     [[nodiscard]] float getTarget() const noexcept { return target; }
+    [[nodiscard]] float getCurrent() const noexcept { return current; }
     [[nodiscard]] bool isSmoothing() const noexcept { return countdown > 0; }
 
 private:

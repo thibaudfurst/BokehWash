@@ -55,6 +55,13 @@ struct ChainSettings
 
     BlockOrder order = static_cast<BlockOrder>(defaults::orderIndex);
     float outputDb = defaults::outputDb;
+
+    /** The panel's BYPASS: the dry input passes through while the chain keeps running behind it, so switching
+        back brings its tails straight back (a compare). */
+    bool bypass = defaults::panelBypass;
+    /** POWER (the host's bypass inverted): off fades to the dry input, then the chain rests; it starts again
+        from silence when powered back on. */
+    bool powered = !defaults::hostBypass;
 };
 
 /** The factory settings (same as a default-constructed ChainSettings). */
@@ -72,6 +79,7 @@ struct ChainSettings
     at the start of every control-rate sub-block of at most controlBlockSize samples, and
     per-sample smoothers inside each block do the interpolation. Non-finite input samples
     are zeroed, and if the output ever turns non-finite the chain resets itself.
+    BYPASS and POWER cross-fade between the chain's output and its untouched input over bypassFadeSeconds.
     All memory is allocated in prepare(). */
 class BokehWashChain
 {
@@ -84,6 +92,10 @@ public:
 
     /** Processes a stereo pair in place. Any numSamples is accepted. */
     void process(float* left, float* right, int numSamples, const ChainSettings& settings) noexcept;
+
+    /** The compressor's largest gain reduction in dB during the last process() call (0 while COMP is off or the
+        chain is bypassed), for the UI's GR meter. */
+    [[nodiscard]] float getGainReductionDb() const noexcept { return peakGainReductionDb; }
 
 private:
     struct BlockState
@@ -109,7 +121,12 @@ private:
     LinearSmoother inputGain;
     LinearSmoother outputGain;
     std::array<float, controlBlockSize> dryL{}, dryR{};
+    LinearSmoother dryMix; ///< 0: the chain's output, 1: its input (BYPASS, or POWER off)
+    std::array<float, controlBlockSize> inputL{}, inputR{};
+    float wetAmount = 1.0f;           ///< 1 - dryMix over the current sub-block, for the GR meter
+    float peakGainReductionDb = 0.0f; ///< over the current process() call, scaled by COMP's bypass crossfade
     bool firstBlock = true;
+    bool resting = false; ///< POWER off and faded out: the chain is not running
 };
 
 } // namespace bokehwash

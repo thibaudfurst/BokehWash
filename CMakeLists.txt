@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.25)
 
-project(BokehWash VERSION 0.1.0 LANGUAGES C CXX)
+project(BokehWash VERSION 0.2.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -29,6 +29,16 @@ target_compile_options(BokehWashDsp PRIVATE
     $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-Wall -Wextra -Wpedantic -Wshadow -Wconversion>)
 set_target_properties(BokehWashDsp PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
+# UI logic with no JUCE (readout text, graph maths): plain C++20 as well, so the tests can link it.
+add_library(BokehWashUiText STATIC Source/ui/ValueText.cpp Source/ui/GraphMath.cpp Source/ui/PanelController.cpp)
+target_include_directories(BokehWashUiText PUBLIC Source)
+target_link_libraries(BokehWashUiText PUBLIC BokehWashDsp)
+target_compile_features(BokehWashUiText PUBLIC cxx_std_20)
+target_compile_options(BokehWashUiText PRIVATE
+    $<$<CXX_COMPILER_ID:MSVC>:/W4 /permissive->
+    $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-Wall -Wextra -Wpedantic -Wshadow -Wconversion>)
+set_target_properties(BokehWashUiText PROPERTIES POSITION_INDEPENDENT_CODE ON)
+
 # ---------------------------------------------------------------------------
 # Plugin
 # ---------------------------------------------------------------------------
@@ -50,7 +60,49 @@ juce_add_plugin(BokehWash
 target_sources(BokehWash PRIVATE
     Source/Parameters.cpp
     Source/PluginEditor.cpp
-    Source/PluginProcessor.cpp)
+    Source/PluginProcessor.cpp
+    Source/ProgramStore.cpp
+    Source/ui/AboutPanel.cpp
+    Source/ui/BlockDiagram.cpp
+    Source/ui/BlockSwitch.cpp
+    Source/ui/BokehWashLookAndFeel.cpp
+    Source/ui/Drawer.cpp
+    Source/ui/DrawerHandle.cpp
+    Source/ui/EffectGraphs.cpp
+    Source/ui/EffectSection.cpp
+    Source/ui/Fonts.cpp
+    Source/ui/FrontPanel.cpp
+    Source/ui/KnobCell.cpp
+    Source/ui/LedBar.cpp
+    Source/ui/PanelWidgets.cpp
+    Source/ui/ParameterInfo.cpp
+    Source/ui/RackComponent.cpp
+    Source/ui/RackKnob.cpp
+    Source/ui/Surfaces.cpp
+    Source/ui/UiState.cpp
+    Source/ui/ValueReadout.cpp
+    Source/ui/Wordmark.cpp)
+
+target_include_directories(BokehWash PRIVATE Source)
+
+# Fonts (SIL OFL 1.1, licences next to them in Resources/Fonts) embedded as binary data.
+juce_add_binary_data(BokehWashFonts
+    HEADER_NAME BokehWashFonts.h
+    NAMESPACE fonts
+    SOURCES
+        Resources/Fonts/BarlowCondensed-Medium.ttf
+        Resources/Fonts/BarlowCondensed-SemiBold.ttf
+        Resources/Fonts/BarlowCondensed-Bold.ttf
+        Resources/Fonts/BarlowCondensed-ExtraBold.ttf
+        Resources/Fonts/Orbitron-Black.ttf)
+set_target_properties(BokehWashFonts PROPERTIES POSITION_INDEPENDENT_CODE ON)
+
+# The AGPL v3 text, shown in full on the About screen so it works offline.
+juce_add_binary_data(BokehWashDocs
+    HEADER_NAME BokehWashDocs.h
+    NAMESPACE docs
+    SOURCES LICENSE)
+set_target_properties(BokehWashDocs PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
 # JUCE_ASIO uses the ASIO SDK headers bundled with JUCE (GPLv3 option, AGPL-compatible).
 # It only takes effect on Windows (JUCE compiles it inside its JUCE_WINDOWS block).
@@ -63,6 +115,9 @@ target_compile_definitions(BokehWash PUBLIC
 target_link_libraries(BokehWash
     PRIVATE
         BokehWashDsp
+        BokehWashUiText
+        BokehWashFonts
+        BokehWashDocs
         juce::juce_audio_utils
     PUBLIC
         juce::juce_recommended_config_flags

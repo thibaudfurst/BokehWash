@@ -53,6 +53,10 @@ BokehWashAudioProcessor::BokehWashAudioProcessor()
     raw.reverbMix = getRaw(apvts, params::reverbMix);
     raw.order = getRaw(apvts, params::order);
     raw.output = getRaw(apvts, params::output);
+    raw.hostBypass = getRaw(apvts, params::hostBypass);
+    raw.panelBypass = getRaw(apvts, params::panelBypass);
+    hostBypassParameter = apvts.getParameter(params::hostBypass);
+    jassert(hostBypassParameter != nullptr);
 }
 
 void BokehWashAudioProcessor::prepareToPlay(double sampleRate, int /*samplesPerBlock*/)
@@ -110,6 +114,9 @@ ChainSettings BokehWashAudioProcessor::readSettings() const noexcept
 
     s.order = load(raw.order) > 0.5f ? BlockOrder::RevThenMod : BlockOrder::ModThenRev;
     s.outputDb = load(raw.output);
+
+    s.bypass = load(raw.panelBypass) > 0.5f;
+    s.powered = load(raw.hostBypass) < 0.5f;
     return s;
 }
 
@@ -120,21 +127,19 @@ double BokehWashAudioProcessor::getTailLengthSeconds() const
     return computeTailSeconds(readSettings());
 }
 
-void BokehWashAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer& /*midi*/)
+bool BokehWashAudioProcessor::prepareChannels(juce::AudioBuffer<float>& buffer)
 {
-    juce::ScopedNoDenormals noDenormals;
-
     const auto numSamples = buffer.getNumSamples();
     const auto numInputs = getTotalNumInputChannels();
     const auto numOutputs = getTotalNumOutputChannels();
 
     if (numOutputs < 2 || buffer.getNumChannels() < 2)
-        return;
+        return false;
 
     if (numInputs == 0)
     {
         buffer.clear();
-        return;
+        return false;
     }
 
     // Mono in -> stereo out: the Symphonic, delay and reverb build the stereo image.
@@ -143,8 +148,39 @@ void BokehWashAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juc
 
     for (auto ch = 2; ch < numOutputs; ++ch)
         buffer.clear(ch, 0, numSamples);
+    return true;
+}
 
-    chain.process(buffer.getWritePointer(0), buffer.getWritePointer(1), numSamples, readSettings());
+void BokehWashAudioProcessor::processBlockBypassed(juce::AudioBuffer<float>& buffer, juce::MidiBuffer& /*midi*/)
+{
+    juce::ScopedNoDenormals noDenormals;
+    // As POWER off: the chain fades to the input and rests, so un-bypassing restarts it from silence rather than
+    // replaying the tails it held when the host bypassed it.
+    process(buffer, false);
+}
+
+void BokehWashAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer& /*midi*/)
+{
+    juce::ScopedNoDenormals noDenormals;
+    process(buffer, true);
+}
+
+void BokehWashAudioProcessor::process(juce::AudioBuffer<float>& buffer, bool hostProcessing) noexcept
+{
+    if (!prepareChannels(buffer))
+        return;
+    const auto numSamples = buffer.getNumSamples();
+
+    auto settings = readSettings();
+    settings.powered = settings.powered && hostProcessing;
+    // Input as the INPUT LEVEL knob drives the chain (the panel's PEAK / SIGNAL LEDs).
+    const auto inputPeak = juce::jmax(buffer.getMagnitude(0, 0, numSamples), buffer.getMagnitude(1, 0, numSamples))
+                           * juce::Decibels::decibelsToGain(settings.inputDb);
+
+    chain.process(buffer.getWritePointer(0), buffer.getWritePointer(1), numSamples, settings);
+
+    meters.push(inputPeak, buffer.getMagnitude(0, 0, numSamples), buffer.getMagnitude(1, 0, numSamples),
+                chain.getGainReductionDb());
 }
 
 juce::AudioProcessorEditor* BokehWashAudioProcessor::createEditor()
@@ -155,14 +191,26 @@ juce::AudioProcessorEditor* BokehWashAudioProcessor::createEditor()
 void BokehWashAudioProcessor::getStateInformation(juce::MemoryBlock& destData)
 {
     if (const auto xml = apvts.copyState().createXml())
+    {
+        ui::writeUiSettings(*xml, uiSettings.get());
+        program.write(*xml);
         copyXmlToBinary(*xml, destData);
+    }
 }
 
 void BokehWashAudioProcessor::setStateInformation(const void* data, int sizeInBytes)
 {
-    if (const auto xml = getXmlFromBinary(data, sizeInBytes))
-        if (xml->hasTagName(apvts.state.getType()))
-            apvts.replaceState(juce::ValueTree::fromXml(*xml));
+    const auto xml = getXmlFromBinary(data, sizeInBytes);
+    if (xml == nullptr || !xml->hasTagName(apvts.state.getType()))
+        return;
+
+    // The UI settings live outside the APVTS tree; a state without them leaves the current UI as it is.
+    if (const auto settings = ui::readUiSettings(*xml))
+        uiSettings.restore(*settings);
+    ui::removeUiSettings(*xml);
+    program.readAndRemove(*xml);
+
+    apvts.replaceState(juce::ValueTree::fromXml(*xml));
 }
 
 } // namespace bokehwash

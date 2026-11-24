@@ -72,4 +72,8 @@ inline constexpr float inputDb = 0.0f; // input gain before COMP: our own contro
 inline constexpr int orderIndex = 1; // 0: MOD -> REV, 1: REV -> MOD
 inline constexpr float outputDb = 0.0f;
 
+// Outside the program: the unit powers up on and not bypassed.
+inline constexpr bool hostBypass = false;
+inline constexpr bool panelBypass = false;
+
 } // namespace bokehwash::defaults

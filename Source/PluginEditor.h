@@ -1,53 +1,42 @@
 #pragma once
 
-#include <juce_audio_processors/juce_audio_processors.h>
+#include "ui/BokehWashLookAndFeel.h"
+#include "ui/RackComponent.h"
+#include "ui/UiState.h"
 
-#include <memory>
-#include <vector>
+#include <juce_audio_processors/juce_audio_processors.h>
 
 namespace bokehwash
 {
 
 class BokehWashAudioProcessor;
 
-/** Simple test UI: one row per block of the original hardware unit, with an on/off switch and rotary controls.
-    The skeuomorphic rack UI will replace this later. */
-class BokehWashAudioProcessorEditor final : public juce::AudioProcessorEditor
+/** Hosts the rack UI. The rack is laid out once at 100 %; the editor scales it with a transform, so the SIZE
+    steps and free window resizing (fixed aspect ratio) only change that one transform. */
+class BokehWashAudioProcessorEditor final : public juce::AudioProcessorEditor, private juce::ChangeListener
 {
 public:
     explicit BokehWashAudioProcessorEditor(BokehWashAudioProcessor& processor);
-    ~BokehWashAudioProcessorEditor() override = default;
+    ~BokehWashAudioProcessorEditor() override;
 
     void paint(juce::Graphics& g) override;
     void resized() override;
 
 private:
-    using SliderAttachment = juce::AudioProcessorValueTreeState::SliderAttachment;
-    using ButtonAttachment = juce::AudioProcessorValueTreeState::ButtonAttachment;
-    using ComboAttachment = juce::AudioProcessorValueTreeState::ComboBoxAttachment;
+    /** Sizes the window for the drawer state and scale, and limits resizing to that aspect ratio. */
+    void applyLayout();
+    void saveSettings();
 
-    struct Control
-    {
-        std::unique_ptr<juce::Label> label;
-        std::unique_ptr<juce::Slider> slider;
-        std::unique_ptr<juce::ComboBox> combo;
-        std::unique_ptr<SliderAttachment> sliderAttachment;
-        std::unique_ptr<ComboAttachment> comboAttachment;
-    };
-
-    struct Row
-    {
-        juce::String title;
-        std::unique_ptr<juce::ToggleButton> toggle;
-        std::unique_ptr<ButtonAttachment> toggleAttachment;
-        std::vector<Control> controls;
-    };
-
-    void addRow(const juce::String& title, const char* toggleId, std::initializer_list<const char*> controlIds);
-    Control makeControl(const char* parameterId);
+    /** A state load restored other UI settings: show them. */
+    void changeListenerCallback(juce::ChangeBroadcaster* source) override;
 
     juce::AudioProcessorValueTreeState& state;
-    std::vector<Row> rows;
+    ui::UiSettingsStore& store;
+    ui::UiSettings settings;
+    ui::BokehWashLookAndFeel lookAndFeel;
+    ui::RackComponent rack;
+    juce::TooltipWindow tooltips{ this, 600 };
+    bool applyingLayout = false;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(BokehWashAudioProcessorEditor)
 };

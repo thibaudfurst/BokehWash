@@ -1,140 +1,105 @@
 #include "PluginEditor.h"
 
-#include "Parameters.h"
 #include "PluginProcessor.h"
+#include "ui/Theme.h"
+
+#include <cmath>
 
 namespace bokehwash
 {
 
-namespace
-{
-constexpr int titleHeight = 36;
-constexpr int rowHeight = 112;
-constexpr int rowTitleWidth = 90;
-constexpr int controlWidth = 92;
-constexpr int margin = 10;
-constexpr int maxControlsPerRow = 5;
-} // namespace
-
 BokehWashAudioProcessorEditor::BokehWashAudioProcessorEditor(BokehWashAudioProcessor& p)
-    : AudioProcessorEditor(&p), state(p.getValueTreeState())
+    : AudioProcessorEditor(&p), state(p.getValueTreeState()), store(p.getUiSettings()), settings(store.get()),
+      rack(state, p.getMeterLevels(), p.getProgramStore(), [&p] { return p.getSampleRate(); })
 {
-    addRow("COMP", params::compOn,
-           { params::compThreshold, params::compRatio, params::compAttack, params::compLevel });
-    addRow("EQ", params::eqOn, { params::eqLow, params::eqMid, params::eqMidFreq, params::eqHigh });
-    addRow("SYM", params::symOn, { params::symSpeed, params::symDepth, params::symMix });
-    // One switch for both rows: the original hardware unit treats Reverb -> Delay as a single block.
-    addRow("REV > DLY", params::revOn,
-           { params::reverbTime, params::reverbHf, params::reverbPreDelay, params::reverbMix });
-    addRow("  > DELAY", nullptr,
-           { params::delayLeft, params::delayRight, params::delayFeedback, params::delayMix });
-    addRow("GLOBAL", nullptr, { params::inputLevel, params::order, params::output });
+    setLookAndFeel(&lookAndFeel);
+    tooltips.setLookAndFeel(&lookAndFeel);
+    addAndMakeVisible(rack);
 
-    const auto width = margin * 2 + rowTitleWidth + maxControlsPerRow * controlWidth;
-    const auto height = titleHeight + static_cast<int>(rows.size()) * rowHeight + margin;
-    setResizable(true, true);
-    setResizeLimits(width, height, width * 2, height * 2);
-    setSize(width, height);
+    rack.setDrawerOpen(settings.drawerOpen);
+    rack.setGreenDisplay(settings.greenDisplay);
+    rack.onDisplayStyleChanged = [this](bool green) {
+        settings.greenDisplay = green;
+        saveSettings();
+    };
+    rack.onDrawerToggled = [this](bool open) {
+        settings.drawerOpen = open;
+        applyLayout();
+        saveSettings();
+    };
+    rack.onScaleChosen = [this](float scale) {
+        settings.scale = scale;
+        applyLayout();
+        saveSettings();
+    };
+
+    // Resizing comes from the host's or the OS's window frame; no corner grip over the rack.
+    setResizable(true, false);
+    applyLayout();
+
+    store.addChangeListener(this);
 }
 
-BokehWashAudioProcessorEditor::Control BokehWashAudioProcessorEditor::makeControl(const char* parameterId)
+BokehWashAudioProcessorEditor::~BokehWashAudioProcessorEditor()
 {
-    Control control;
-    auto* parameter = state.getParameter(parameterId);
-    jassert(parameter != nullptr);
+    store.removeChangeListener(this);
+    tooltips.setLookAndFeel(nullptr);
+    setLookAndFeel(nullptr);
+}
 
-    control.label = std::make_unique<juce::Label>(juce::String{}, parameter->getName(32));
-    control.label->setJustificationType(juce::Justification::centred);
-    control.label->setFont(juce::FontOptions{ 12.0f });
-    addAndMakeVisible(*control.label);
+void BokehWashAudioProcessorEditor::applyLayout()
+{
+    const juce::ScopedValueSetter<bool> guard{ applyingLayout, true };
 
-    if (dynamic_cast<juce::AudioParameterChoice*>(parameter) != nullptr)
-    {
-        control.combo = std::make_unique<juce::ComboBox>();
-        control.combo->addItemList(parameter->getAllValueStrings(), 1);
-        addAndMakeVisible(*control.combo);
-        control.comboAttachment = std::make_unique<ComboAttachment>(state, parameterId, *control.combo);
-    }
+    const auto width = static_cast<double>(ui::theme::rackWidth);
+    const auto height = static_cast<double>(ui::RackComponent::heightFor(settings.drawerOpen));
+    rack.setSize(ui::theme::rackWidth, static_cast<int>(height));
+
+    // Limits first (they may resize the window), then the aspect ratio, then the size itself.
+    setResizeLimits(juce::roundToInt(width * ui::theme::minScale), juce::roundToInt(height * ui::theme::minScale),
+                    juce::roundToInt(width * ui::theme::maxScale), juce::roundToInt(height * ui::theme::maxScale));
+    if (auto* sizeConstrainer = getConstrainer())
+        sizeConstrainer->setFixedAspectRatio(width / height);
+
+    // setSize lays out through resized() when the size changes; the rack's height may have changed without it.
+    const auto newWidth = juce::roundToInt(width * settings.scale), newHeight = juce::roundToInt(height * settings.scale);
+    if (newWidth == getWidth() && newHeight == getHeight())
+        resized();
     else
-    {
-        control.slider = std::make_unique<juce::Slider>(juce::Slider::RotaryHorizontalVerticalDrag,
-                                                        juce::Slider::TextBoxBelow);
-        control.slider->setTextBoxStyle(juce::Slider::TextBoxBelow, false, controlWidth - 8, 18);
-        addAndMakeVisible(*control.slider);
-        control.sliderAttachment = std::make_unique<SliderAttachment>(state, parameterId, *control.slider);
-    }
-
-    return control;
+        setSize(newWidth, newHeight);
 }
 
-void BokehWashAudioProcessorEditor::addRow(const juce::String& title, const char* toggleId,
-                                           std::initializer_list<const char*> controlIds)
+void BokehWashAudioProcessorEditor::saveSettings()
 {
-    Row row;
-    row.title = title;
+    store.set(settings);
+}
 
-    if (toggleId != nullptr)
-    {
-        row.toggle = std::make_unique<juce::ToggleButton>("On");
-        addAndMakeVisible(*row.toggle);
-        row.toggleAttachment = std::make_unique<ButtonAttachment>(state, toggleId, *row.toggle);
-    }
-
-    for (const auto* id : controlIds)
-        row.controls.push_back(makeControl(id));
-
-    rows.push_back(std::move(row));
+void BokehWashAudioProcessorEditor::changeListenerCallback(juce::ChangeBroadcaster*)
+{
+    settings = store.get();
+    rack.setDrawerOpen(settings.drawerOpen);
+    rack.setGreenDisplay(settings.greenDisplay);
+    applyLayout();
 }
 
 void BokehWashAudioProcessorEditor::paint(juce::Graphics& g)
 {
-    g.fillAll(juce::Colour{ 0xff1d1f22 });
-
-    auto bounds = getLocalBounds().reduced(margin, 0);
-    g.setColour(juce::Colours::white);
-    g.setFont(juce::FontOptions{ 20.0f, juce::Font::bold });
-    g.drawText("BOKEH WASH", bounds.removeFromTop(titleHeight), juce::Justification::centredLeft);
-
-    const auto scaledRowHeight = (getHeight() - titleHeight - margin) / static_cast<int>(rows.size());
-    g.setFont(juce::FontOptions{ 14.0f, juce::Font::bold });
-
-    for (const auto& row : rows)
-    {
-        auto rowBounds = bounds.removeFromTop(scaledRowHeight);
-        g.setColour(juce::Colour{ 0xff2a2d31 });
-        g.fillRoundedRectangle(rowBounds.reduced(0, 3).toFloat(), 6.0f);
-        g.setColour(juce::Colours::lightgrey);
-        g.drawText(row.title, rowBounds.removeFromLeft(rowTitleWidth).reduced(8, 10).removeFromTop(20),
-                   juce::Justification::centredLeft);
-    }
+    // Only shows at the rack's rounded corners.
+    g.fillAll(ui::theme::colours::background);
 }
 
 void BokehWashAudioProcessorEditor::resized()
 {
-    auto bounds = getLocalBounds().reduced(margin, 0);
-    bounds.removeFromTop(titleHeight);
+    const auto scale = static_cast<float>(getWidth()) / static_cast<float>(ui::theme::rackWidth);
+    rack.setTransform(juce::AffineTransform::scale(scale));
+    rack.setCurrentScale(applyingLayout ? settings.scale : scale);
 
-    const auto scaledRowHeight = (getHeight() - titleHeight - margin) / static_cast<int>(rows.size());
-    const auto scaledControlWidth = (bounds.getWidth() - rowTitleWidth) / maxControlsPerRow;
-
-    for (auto& row : rows)
+    // A drag on the window frame: remember the new free scale. The tolerance matches the SIZE pills', so a
+    // host rounding the window by a pixel or two after a SIZE click does not turn the step into a free scale.
+    if (!applyingLayout && std::abs(scale - settings.scale) > ui::theme::scaleTolerance)
     {
-        auto rowBounds = bounds.removeFromTop(scaledRowHeight).reduced(0, 6);
-        auto titleArea = rowBounds.removeFromLeft(rowTitleWidth);
-
-        if (row.toggle != nullptr)
-            row.toggle->setBounds(titleArea.reduced(6, 0).withTrimmedTop(32).withHeight(24));
-
-        for (auto& control : row.controls)
-        {
-            auto area = rowBounds.removeFromLeft(scaledControlWidth).reduced(4, 0);
-            control.label->setBounds(area.removeFromTop(16));
-
-            if (control.slider != nullptr)
-                control.slider->setBounds(area);
-            else if (control.combo != nullptr)
-                control.combo->setBounds(area.withSizeKeepingCentre(area.getWidth(), 24));
-        }
+        settings.scale = juce::jlimit(ui::theme::minScale, ui::theme::maxScale, scale);
+        saveSettings();
     }
 }
 

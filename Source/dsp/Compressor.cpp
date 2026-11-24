@@ -27,6 +27,7 @@ void Compressor::prepare(double newSampleRate)
 void Compressor::reset() noexcept
 {
     gainReductionDb = 0.0f;
+    peakGainReductionDb = 0.0f;
     makeup.snapToTarget();
 }
 
@@ -35,13 +36,7 @@ void Compressor::setParameters(float newThresholdDb, CompressorRatio ratio, floa
 {
     thresholdDb = newThresholdDb;
 
-    switch (ratio)
-    {
-        case CompressorRatio::TwoToOne: slope = 1.0f - 1.0f / 2.0f; break;
-        case CompressorRatio::FourToOne: slope = 1.0f - 1.0f / 4.0f; break;
-        case CompressorRatio::EightToOne: slope = 1.0f - 1.0f / 8.0f; break;
-        case CompressorRatio::Infinite: slope = 1.0f; break;
-    }
+    slope = slopeFor(ratio);
 
     if (newAttackMs != attackMs)
     {
@@ -61,9 +56,21 @@ void Compressor::setParameters(float newThresholdDb, CompressorRatio ratio, floa
     }
 }
 
-float Compressor::computeGainReductionDb(float levelDb) const noexcept
+float Compressor::slopeFor(CompressorRatio ratio) noexcept
 {
-    const auto over = levelDb - thresholdDb;
+    switch (ratio)
+    {
+        case CompressorRatio::TwoToOne: return 1.0f - 1.0f / 2.0f;
+        case CompressorRatio::FourToOne: return 1.0f - 1.0f / 4.0f;
+        case CompressorRatio::EightToOne: return 1.0f - 1.0f / 8.0f;
+        case CompressorRatio::Infinite: return 1.0f;
+    }
+    return 0.5f;
+}
+
+float Compressor::staticGainReductionDb(float levelDb, float threshold, float curveSlope) noexcept
+{
+    const auto over = levelDb - threshold;
 
     if (2.0f * over < -kneeDb)
         return 0.0f;
@@ -71,10 +78,10 @@ float Compressor::computeGainReductionDb(float levelDb) const noexcept
     if (2.0f * std::abs(over) <= kneeDb)
     {
         const auto x = over + 0.5f * kneeDb;
-        return slope * x * x / (2.0f * kneeDb);
+        return curveSlope * x * x / (2.0f * kneeDb);
     }
 
-    return slope * over;
+    return curveSlope * over;
 }
 
 void Compressor::process(float* left, float* right, int numSamples) noexcept
@@ -85,6 +92,7 @@ void Compressor::process(float* left, float* right, int numSamples) noexcept
         const auto target = computeGainReductionDb(gainToDb(peak));
         const auto coeff = target > gainReductionDb ? attackCoeff : releaseCoeff;
         gainReductionDb = target + coeff * (gainReductionDb - target);
+        peakGainReductionDb = std::max(peakGainReductionDb, gainReductionDb);
 
         const auto gain = dbToGain(-gainReductionDb) * makeup.next();
         left[i] *= gain;
