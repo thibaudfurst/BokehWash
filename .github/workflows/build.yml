@@ -1,0 +1,192 @@
+# Builds, tests and packages BokehWash on Windows, macOS (universal) and Linux.
+# Every push uploads one package per platform as a run artifact; a v* tag also
+# publishes them as a GitHub Release.
+name: Build
+
+on:
+  push:
+    branches: ["**"]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows
+            os: windows-latest
+            platform: windows-x64
+          - name: macOS
+            os: macos-latest
+            platform: macos-universal
+          - name: Linux
+            os: ubuntu-24.04
+            platform: linux-x64
+
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+
+      - name: Install CMake and Ninja
+        uses: lukka/get-cmake@latest
+
+      - name: Set up MSVC
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libasound2-dev libjack-jackd2-dev libfreetype-dev libfontconfig1-dev \
+            libx11-dev libxcomposite-dev libxcursor-dev libxext-dev libxinerama-dev \
+            libxrandr-dev libxrender-dev libgl1-mesa-dev
+
+      - name: Configure
+        run: |
+          extra=()
+          if [[ "$RUNNER_OS" == "macOS" ]]; then
+            extra+=("-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64" "-DCMAKE_OSX_DEPLOYMENT_TARGET=11.0")
+          fi
+          cmake --preset ninja-release "${extra[@]}"
+
+      - name: Build
+        run: cmake --build --preset ninja-release
+
+      - name: Test
+        run: ctest --preset ninja-release
+
+      - name: Check universal binary
+        if: runner.os == 'macOS'
+        run: |
+          out=build/ninja-release/BokehWash_artefacts/Release
+          for bin in "$out/VST3/BokehWash.vst3/Contents/MacOS/BokehWash" \
+                     "$out/AU/BokehWash.component/Contents/MacOS/BokehWash" \
+                     "$out/Standalone/BokehWash.app/Contents/MacOS/BokehWash"; do
+            archs=$(lipo -archs "$bin")
+            echo "$bin: $archs"
+            [[ "$archs" == *arm64* && "$archs" == *x86_64* ]] || { echo "::error::$bin is not universal"; exit 1; }
+          done
+
+      - name: Package
+        id: package
+        run: |
+          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
+            version="$GITHUB_REF_NAME"
+          else
+            version="$(git rev-parse --short HEAD)"
+          fi
+          name="BokehWash-${version}-${{ matrix.platform }}"
+          out=build/ninja-release/BokehWash_artefacts/Release
+          mkdir -p "dist/$name"
+          cp LICENSE "dist/$name/LICENSE.txt"
+
+          case "$RUNNER_OS" in
+            Windows)
+              cp -R "$out/VST3/BokehWash.vst3" "dist/$name/"
+              cp "$out/Standalone/BokehWash.exe" "dist/$name/"
+              cat > "dist/$name/INSTALL.txt" <<'EOF'
+          BokehWash for Windows (64-bit)
+
+          VST3: copy the whole BokehWash.vst3 folder to
+                C:\Program Files\Common Files\VST3
+          Then rescan plug-ins in your DAW.
+
+          Standalone: run BokehWash.exe.
+          EOF
+              (cd dist && 7z a -tzip "$name.zip" "$name" > /dev/null)
+              file="dist/$name.zip"
+              ;;
+            macOS)
+              cp -R "$out/VST3/BokehWash.vst3" "dist/$name/"
+              cp -R "$out/AU/BokehWash.component" "dist/$name/"
+              cp -R "$out/Standalone/BokehWash.app" "dist/$name/"
+              cat > "dist/$name/INSTALL.txt" <<'EOF'
+          BokehWash for macOS (universal: Apple Silicon and Intel, macOS 11+)
+
+          VST3: copy BokehWash.vst3 to ~/Library/Audio/Plug-Ins/VST3/
+          AU:   copy BokehWash.component to ~/Library/Audio/Plug-Ins/Components/
+          Standalone: copy BokehWash.app to /Applications
+
+          This build is not notarized. After copying, clear the quarantine flag in Terminal:
+            xattr -dr com.apple.quarantine ~/Library/Audio/Plug-Ins/VST3/BokehWash.vst3
+            xattr -dr com.apple.quarantine ~/Library/Audio/Plug-Ins/Components/BokehWash.component
+            xattr -dr com.apple.quarantine /Applications/BokehWash.app
+
+          Ableton Live: turn on "Use VST3 Plug-in System Folders" in
+          Settings > Plug-Ins, then rescan.
+          EOF
+              ditto -c -k --keepParent "dist/$name" "dist/$name.zip"
+              file="dist/$name.zip"
+              ;;
+            Linux)
+              cp -R "$out/VST3/BokehWash.vst3" "dist/$name/"
+              cp -R "$out/LV2/BokehWash.lv2" "dist/$name/"
+              cp "$out/Standalone/BokehWash" "dist/$name/"
+              cat > "dist/$name/INSTALL.txt" <<'EOF'
+          BokehWash for Linux (x86-64)
+
+          VST3: copy BokehWash.vst3 to ~/.vst3/
+          LV2:  copy BokehWash.lv2 to ~/.lv2/
+          Standalone: run ./BokehWash (needs ALSA or JACK).
+          Then rescan plug-ins in your DAW.
+          EOF
+              tar -C dist -czf "dist/$name.tar.gz" "$name"
+              file="dist/$name.tar.gz"
+              ;;
+          esac
+
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+          echo "file=$file" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.package.outputs.name }}
+          path: ${{ steps.package.outputs.file }}
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check the tag matches the project version
+        run: |
+          project_version=$(sed -nE 's/^project\(BokehWash VERSION ([0-9.]+).*/\1/p' CMakeLists.txt)
+          tag_version="${GITHUB_REF_NAME#v}"
+          if [[ "$project_version" != "$tag_version" ]]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match project version $project_version in CMakeLists.txt"
+            exit 1
+          fi
+
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - uses: softprops/action-gh-release@v3
+        with:
+          files: dist/*
+          generate_release_notes: true

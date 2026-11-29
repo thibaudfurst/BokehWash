@@ -42,13 +42,23 @@ set_target_properties(BokehWashUiText PROPERTIES POSITION_INDEPENDENT_CODE ON)
 # ---------------------------------------------------------------------------
 # Plugin
 # ---------------------------------------------------------------------------
+# VST3 + Standalone everywhere, plus the native format of each platform: AU on macOS, LV2 on Linux.
+set(BOKEHWASH_FORMATS VST3 Standalone)
+if(APPLE)
+    list(APPEND BOKEHWASH_FORMATS AU)
+elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    list(APPEND BOKEHWASH_FORMATS LV2)
+endif()
+
 juce_add_plugin(BokehWash
     PRODUCT_NAME "BokehWash"
     COMPANY_NAME "Thibaud Furst"
     BUNDLE_ID "me.thibaudfurst.bokehwash"
     PLUGIN_MANUFACTURER_CODE Tfur
     PLUGIN_CODE Bkwh
-    FORMATS VST3 Standalone
+    FORMATS ${BOKEHWASH_FORMATS}
+    AU_MAIN_TYPE kAudioUnitType_Effect
+    LV2URI "https://github.com/thibaudfurst/BokehWash"
     IS_SYNTH FALSE
     NEEDS_MIDI_INPUT FALSE
     NEEDS_MIDI_OUTPUT FALSE
